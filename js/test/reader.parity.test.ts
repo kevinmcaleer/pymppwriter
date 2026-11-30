@@ -10,7 +10,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readProject, MppReadError } from "../src/reader.ts";
+import { readProject, MppReadError, declaredCount, outlineOrder } from "../src/reader.ts";
 import { MppWriter } from "../src/writer.ts";
 import { Storage, writeCfb } from "../src/cfb.ts";
 import { clearBaseline, setBaseline, type Baseline, type Project } from "../src/model.ts";
@@ -71,6 +71,38 @@ test("both readers describe the same project", { skip: !runnable }, () => {
     );
     assert.deepEqual(asJson(new Uint8Array(readFileSync(file))), want, `models differ for ${file}`);
   }
+});
+
+test("a long-edited file reads like the clean one, in both readers", { skip: !runnable }, () => {
+  // out-of-order rows, a deleted row and stale table tails: see tests/stale_fixture.py
+  const dir = mkdtempSync(join(tmpdir(), "mppwriter-stale-"));
+  const clean = join(dir, "clean.mpp");
+  const stale = join(dir, "stale.mpp");
+  execFileSync(python, [`${repo}/js/test/parity_writer.py`, repo, template, clean], { cwd: repo });
+  execFileSync(python, [`${repo}/tests/stale_fixture.py`, repo, clean, stale], { cwd: repo });
+
+  const got = asJson(new Uint8Array(readFileSync(stale))) as { tasks: unknown[] };
+  assert.ok(got.tasks.length > 0);
+  assert.deepEqual(got, asJson(new Uint8Array(readFileSync(clean))), "the stale entries changed the model");
+  const want = JSON.parse(
+    execFileSync(python, [`${repo}/js/test/parity_reader.py`, repo, stale], { cwd: repo }).toString(),
+  );
+  assert.deepEqual(got, want, "the two readers disagree about the long-edited file");
+});
+
+test("the declared record count is trusted only when usable", () => {
+  const dword = (n: number) => Uint8Array.from([n & 0xff, (n >> 8) & 0xff, 0, 0]);
+  assert.equal(declaredCount(new Map([[7, dword(5)]]), 7, 9), 5);
+  assert.equal(declaredCount(new Map([[7, dword(5)]]), 7, 4), 4); // more than the stream holds: ignore
+  assert.equal(declaredCount(new Map([[7, dword(0)]]), 7, 9), 9);
+  assert.equal(declaredCount(new Map(), 7, 9), 9);
+  assert.equal(declaredCount(new Map([[7, dword(5)]]), undefined, 9), 9);
+});
+
+test("outline order sorts by row id and keeps stream order for ties", () => {
+  const rows: Array<[number | null, number, string]> =
+    [[3, 0, "c"], [1, 1, "a"], [null, 2, "tail"], [2, 3, "b"], [2, 4, "b2"]];
+  assert.deepEqual(outlineOrder(rows), ["a", "b", "b2", "c", "tail"]);
 });
 
 test("a file this library wrote reads back as the project that went in", { skip: !runnable }, () => {

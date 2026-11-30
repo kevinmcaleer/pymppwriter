@@ -2,7 +2,8 @@ name: tests
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # pinned: ubuntu-latest (26.04) no longer offers Python 3.9, which pyproject still supports
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
