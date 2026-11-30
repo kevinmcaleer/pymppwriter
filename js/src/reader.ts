@@ -36,6 +36,34 @@ const REL_TYPE_NAMES = invert(REL_TYPES);
 const CONSTRAINT_NAMES = invert(CONSTRAINT_TYPES);
 const UNIT_NAMES = invert(UNITS_CODES);
 
+/** Low word of a FixedMeta item's flags dword; set = deleted record. */
+const DELETED_FLAGS = 0xffff;
+
+/**
+ * How many fixed-stream entries Props says are real, or `available` when it
+ * says nothing usable (no key, zero, or more than the stream holds).
+ */
+export function declaredCount(props: Map<number, Uint8Array>, key: number | undefined, available: number): number {
+  const raw = key === undefined ? undefined : props.get(key);
+  if (raw && raw.length >= 4) {
+    const n = dv(raw).getUint32(0, true);
+    if (n > 0 && n <= available) return n;
+  }
+  return available;
+}
+
+/**
+ * Sort [row id, stream index, item] triples into outline order.
+ *
+ * The fixed stream lists records in the order they were created or moved, not
+ * in row order; the ID field is the row number, which is what outline levels
+ * and parents are relative to. Ties (and a missing ID) keep stream order.
+ */
+export function outlineOrder<T>(rows: Array<readonly [number | null, number, T]>): T[] {
+  const key = (id: number | null) => id ?? 2 ** 32;
+  return [...rows].sort((a, b) => key(a[0]) - key(b[0]) || a[1] - b[1]).map((r) => r[2]);
+}
+
 /** One entity class with its records and its field map. */
 class Klass {
   fm: Map<number, B.FieldItem>;
@@ -44,23 +72,27 @@ class Klass {
   metas: Uint8Array[] = [];
   recs2: Uint8Array[] = [];
   metas2: Uint8Array[] = [];
+  count = 0;
   table = new Map<number, Map<number, number>>();
   vdata: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
 
-  constructor(reader: Reader, storage: string, metaSize: number, meta2Size: number, propsKey: number) {
+  constructor(
+    reader: Reader, storage: string, metaSize: number, meta2Size: number, propsKey: number, countKey?: number,
+  ) {
     [this.fm, this.bit] = reader.classMap(propsKey);
     const meta = reader.maybe(`${storage}/FixedMeta`);
     const data = reader.maybe(`${storage}/FixedData`);
     if (!meta || !data) return;
     const parsed = B.parseFixedMetaAuto(meta, metaSize);
     this.metas = parsed.items;
-    this.recs = B.splitFixedData(data, parsed.items);
+    this.recs = B.splitFixedData(data, parsed.items, true);
+    this.count = declaredCount(reader.props, countKey, this.recs.length);
     const meta2 = reader.maybe(`${storage}/Fixed2Meta`);
     const data2 = reader.maybe(`${storage}/Fixed2Data`);
     if (meta2 && data2) {
       const parsed2 = B.parseFixedMetaAuto(meta2, meta2Size);
       this.metas2 = parsed2.items;
-      this.recs2 = B.splitFixedData(data2, parsed2.items);
+      this.recs2 = B.splitFixedData(data2, parsed2.items, true);
     }
     const varMeta = reader.maybe(`${storage}/VarMeta`);
     const varData = reader.maybe(`${storage}/Var2Data`);
@@ -68,6 +100,27 @@ class Klass {
       this.table = B.parseVarMeta(varMeta).table;
       this.vdata = varData;
     }
+  }
+
+  /**
+   * Indices of the records Project itself would load.
+   *
+   * Two kinds of leftover entries sit in the fixed streams of a file that has
+   * been edited for a while, and neither is part of the plan:
+   *
+   * - entries past the record count declared in Props — Project drops those
+   *   on load, and an earlier generation of the table is often still there,
+   *   listing records that are also listed earlier;
+   * - entries whose meta flags carry a "deleted" bit (the low word of the
+   *   first dword; live records have it clear), which keep the old contents,
+   *   ID and parent of a row that was removed.
+   */
+  liveRows(): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < Math.min(this.count, this.metas.length); i++) {
+      if (!(dv(this.metas[i]!).getUint32(0, true) & DELETED_FLAGS)) out.push(i);
+    }
+    return out;
   }
 
   private src(i: number, it: B.FieldItem): Uint8Array {
@@ -145,13 +198,16 @@ const round4 = (n: number) => Math.round(n * 10000) / 10000;
 /** Read an .mpp into a Project. Throws MppReadError when it is not one. */
 export function readProject(bytes: Uint8Array): Project {
   const r = new Reader(bytes);
-  const tasksK = new Klass(r, `${PRJ}/TBkndTask`, TASK_META_SIZE, TASK_META2_SIZE, B.PROPS_TASK_FIELD_MAP);
-  const rscK = new Klass(r, `${PRJ}/TBkndRsc`, RSC_META_SIZE, 53, B.PROPS_RESOURCE_FIELD_MAP);
-  const assnK = new Klass(r, `${PRJ}/TBkndAssn`, ASSN_META_SIZE, 53, B.PROPS_ASSIGNMENT_FIELD_MAP);
+  const tasksK = new Klass(
+    r, `${PRJ}/TBkndTask`, TASK_META_SIZE, TASK_META2_SIZE, B.PROPS_TASK_FIELD_MAP, B.PROPS_TASK_RECORD_COUNT);
+  const rscK = new Klass(
+    r, `${PRJ}/TBkndRsc`, RSC_META_SIZE, 53, B.PROPS_RESOURCE_FIELD_MAP, B.PROPS_RESOURCE_RECORD_COUNT);
+  const assnK = new Klass(
+    r, `${PRJ}/TBkndAssn`, ASSN_META_SIZE, 53, B.PROPS_ASSIGNMENT_FIELD_MAP, B.PROPS_ASSN_RECORD_COUNT);
 
-  const tasks: Task[] = [];
-  tasksK.recs.forEach((rec, i) => {
-    if (rec.length <= 100) return; // stub rows carry no fields
+  const rows: Array<[number | null, number, Task]> = []; // [row ID, stream index, task], put in outline order below
+  tasksK.liveRows().forEach((i) => {
+    if (tasksK.recs[i]!.length <= 100) return; // stub rows carry no fields
     const uid = tasksK.value(i, NATIVE["UNIQUE_ID"]!, "u32");
     if (uid === null || uid === 0) return; // uid 0 is the project summary row
     const start = tasksK.timestamp(i, NATIVE["START"]!);
@@ -184,12 +240,13 @@ export function readProject(bytes: Uint8Array): Project {
     if (constraint && constraint !== "ASAP") task.constraint = constraint;
     const cdate = tasksK.timestamp(i, NATIVE["CONSTRAINT_DATE"]!);
     if (cdate) task.constraintDate = cdate;
-    tasks.push(task);
+    rows.push([tasksK.value(i, NATIVE["ID"]!, "u32"), i, task]);
   });
+  const tasks = outlineOrder(rows);
 
   const resources: Resource[] = [];
-  rscK.recs.forEach((rec, i) => {
-    if (rec.length <= 100) return;
+  rscK.liveRows().forEach((i) => {
+    if (rscK.recs[i]!.length <= 100) return;
     const uid = rscK.value(i, RSC_NATIVE["UNIQUE_ID"]!, "u32");
     if (!uid) return; // uid 0 is Project's unnamed placeholder
     const name = rscK.text(uid, RSC_NATIVE["NAME"]!);
@@ -208,7 +265,7 @@ export function readProject(bytes: Uint8Array): Project {
   });
 
   const assignments: Assignment[] = [];
-  assnK.recs.forEach((_, i) => {
+  assnK.liveRows().forEach((i) => {
     const taskUid = assnK.value(i, ASSN_NATIVE["TASK_UNIQUE_ID"]!, "u32");
     const rscUid = assnK.value(i, ASSN_NATIVE["RESOURCE_UNIQUE_ID"]!, "i32");
     if (!taskUid || rscUid === null || rscUid <= 0) return;
@@ -334,7 +391,8 @@ function readRelations(r: Reader): Relation[] {
   if (!meta || !data) return [];
   const items = B.parseFixedMetaAuto(meta, REL_META_SIZE).items;
   const out: Relation[] = [];
-  for (const rec of B.splitFixedData(data, items)) {
+  const recs = B.splitFixedData(data, items, true);
+  for (const rec of recs.slice(0, declaredCount(r.props, B.PROPS_REL_RECORD_COUNT, recs.length))) {
     if (rec.length < 20) continue;
     const d = dv(rec);
     const pred = d.getUint32(4, true);

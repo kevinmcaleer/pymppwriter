@@ -80,6 +80,13 @@ or a stale parent, an ID that a live row also has — and a deleted task's assig
 resource UID −65535. Records are listed in creation order, not row order; the task `ID` field is the
 row number, and outline levels/parents only make sense in that order. Seen in two Project-saved files
 of 83 and 2,377 task entries (10 and 11 repeated UIDs); both read as consistent outlines once the rules above are applied.
+Because the header count leaves the stale items out, stream length ÷ count is not the item size in
+such a file (it is not a whole number, or it is a whole number that is wrong), so
+`parse_fixed_meta_auto` checks a derived size against the offsets it produces and otherwise takes
+the size nearest the default that cuts the stream into whole items pointing inside FixedData. That
+rule follows from the layout above and is exercised on a synthetic file (`tests/stale_fixture.py`
+gives a clean file out-of-order rows, a deleted row and stale tails); it has not yet been checked
+against a Project-written file whose counts happen to divide.
 
 **Meta item bitmap** (the bytes after the offset dword): one bit per TASK_FIELD_MAP *entry*,
 little-endian bit order, indexed by the entry's position in the field map. The task FixedMeta item

@@ -177,15 +177,51 @@ export function parseFixedMeta(data: Uint8Array, itemSize: number): FixedMeta {
 }
 
 /**
- * parseFixedMeta with the item size derived from the header count, so files of
+ * parseFixedMeta with the item size worked out from the stream, so files of
  * any Project vintage parse: M365 uses 96/51/10-byte Fixed2Meta items where
  * 2010-era files use 92/50/9.
+ *
+ * Normally the size is the stream length over the header count. But that count
+ * is the number of *live* items, and a long-edited file keeps stale ones after
+ * them, so the division can fail, or come out exact at the wrong size: 2 live
+ * relations and 2 stale ones look like two 20-byte items. Items cut at the
+ * wrong size have other bytes where their offsets should be. So the derived
+ * size is only believed when it is near the default and its items each point
+ * at their own record inside FixedData; otherwise the size is the one nearest
+ * the default that cuts the stream into whole items whose offsets all fit.
+ * With no such size the old answer stands: the derived size, or `defaultSize`
+ * when the stream is not a multiple of the count.
  */
 export function parseFixedMetaAuto(data: Uint8Array, defaultSize: number): FixedMeta {
-  const count = view(data).getUint32(8, true);
-  let size = defaultSize;
-  if (count && (data.length - 16) % count === 0) size = (data.length - 16) / count;
-  return parseFixedMeta(data, size);
+  const dv = view(data);
+  const body = data.length - 16;
+  const count = dv.getUint32(8, true); // live items
+  const limit = dv.getUint32(12, true); // FixedData length
+  const nearby: number[] = [];
+  for (let d = 0; d < 5; d++) {
+    for (const s of d ? [defaultSize - d, defaultSize + d] : [defaultSize]) {
+      if (s >= 8 && s >= defaultSize - 3) nearby.push(s);
+    }
+  }
+  const offsets = (size: number): number[] => {
+    const out: number[] = [];
+    for (let pos = 16; pos < body + 16; pos += size) out.push(dv.getUint32(pos + 4, true));
+    return out;
+  };
+
+  const derived = count && body % count === 0 ? body / count : null;
+  if (derived !== null && nearby.includes(derived)) {
+    const live = offsets(derived);
+    if (new Set(live).size === live.length && live.every((off) => off <= limit)) {
+      return parseFixedMeta(data, derived);
+    }
+  }
+  for (const size of nearby) {
+    if (body % size === 0 && body / size >= count && offsets(size).every((off) => off <= limit)) {
+      return parseFixedMeta(data, size);
+    }
+  }
+  return parseFixedMeta(data, derived || defaultSize);
 }
 
 export function buildFixedMeta(header: Uint8Array, items: Uint8Array[], dataLen?: number): Uint8Array {
@@ -196,14 +232,23 @@ export function buildFixedMeta(header: Uint8Array, items: Uint8Array[], dataLen?
   return concat([hdr, ...items]);
 }
 
-export function splitFixedData(data: Uint8Array, metaItems: Uint8Array[]): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  for (let i = 0; i < metaItems.length; i++) {
-    const off = view(metaItems[i]!).getUint32(4, true);
-    const next = i + 1 < metaItems.length ? view(metaItems[i + 1]!).getUint32(4, true) : data.length;
-    out.push(data.subarray(off, next));
+/**
+ * Cut FixedData into one record per meta item.
+ *
+ * By default a record runs to the next item's offset, which assumes the items
+ * are in offset order. A file that has been edited for a while breaks that —
+ * stale items from an earlier table generation sit after the live ones and
+ * point backwards — so `byOffset` ends each record at the next *larger* offset
+ * instead (or the end of the data), whatever order the items are in.
+ */
+export function splitFixedData(data: Uint8Array, metaItems: Uint8Array[], byOffset = false): Uint8Array[] {
+  const offsets = metaItems.map((m) => view(m).getUint32(4, true));
+  if (byOffset) {
+    const starts = [...new Set(offsets)].sort((a, b) => a - b);
+    const end = new Map(starts.map((off, k) => [off, starts[k + 1] ?? data.length] as const));
+    return offsets.map((off) => data.subarray(off, end.get(off)!));
   }
-  return out;
+  return offsets.map((off, i) => data.subarray(off, offsets[i + 1] ?? data.length));
 }
 
 // -------------------------------------------------------- meta bitmaps ----

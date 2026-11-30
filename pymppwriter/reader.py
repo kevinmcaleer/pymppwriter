@@ -82,7 +82,8 @@ class _Klass:
         self.count = declared_count(reader.props, count_key, len(self.recs))
         try:
             self.metas2 = B.parse_fixed_meta_auto(reader._get(f"{storage}/Fixed2Meta"), meta2_size)[2]
-            self.recs2 = B.split_fixed_data(reader._get(f"{storage}/Fixed2Data"), self.metas2)
+            self.recs2 = B.split_fixed_data(reader._get(f"{storage}/Fixed2Data"), self.metas2,
+                                            by_offset=True)
         except KeyError:
             pass
         self.vtable, self.vdata = {}, b""
@@ -371,7 +372,7 @@ def _read_relations(r: _Reader) -> List[Relation]:
     is_2010 = rel_fm.get(9) is not None and rel_fm[9].offset == 0
     try:
         metas = B.parse_fixed_meta_auto(r._get(f"{PRJ}/TBkndCons/FixedMeta"), REL_META_SIZE)[2]
-        recs = B.split_fixed_data(r._get(f"{PRJ}/TBkndCons/FixedData"), metas)
+        recs = B.split_fixed_data(r._get(f"{PRJ}/TBkndCons/FixedData"), metas, by_offset=True)
     except KeyError:
         return []
     out = []

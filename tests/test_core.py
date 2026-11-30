@@ -1245,6 +1245,68 @@ def test_outline_order_sorts_by_row_id_and_keeps_stream_order_for_ties():
     assert outline_order(rows) == ["a", "b", "b2", "c", "tail"]
 
 
+def _meta_stream(size, offsets, count, data_len=1000):
+    """A FixedMeta stream of `size`-byte items whose bitmaps are all ones, so
+    cutting it at the wrong size reads nonsense where an offset should be."""
+    items = [struct.pack("<II", 0x160000, off) + b"\xff" * (size - 8) for off in offsets]
+    return struct.pack("<IIII", B.MAGIC, 4, count, data_len) + b"".join(items)
+
+
+def test_meta_item_size_survives_a_stale_tail():
+    size = lambda stream, default: len(B.parse_fixed_meta_auto(stream, default)[2][0])   # noqa: E731
+    # a clean file: the stream length over the count, whichever era wrote it
+    assert size(_meta_stream(96, range(0, 500, 100), 5), 92) == 96
+    assert size(_meta_stream(51, range(0, 500, 100), 5), 53) == 51
+    # the count leaves the stale items out, which used to read as items twice the size
+    assert size(_meta_stream(47, [0, 100, 200, 0, 100, 200], 3), 47) == 47
+    assert size(_meta_stream(10, [0, 20, 0, 20], 2, data_len=40), 10) == 10
+    # ...and a count that does not divide the stream used to mean the default, right or wrong
+    assert size(_meta_stream(96, [0, 100, 200, 300, 0, 100, 200], 4), 92) == 96
+    # nothing fits: the answers this always gave
+    assert size(_meta_stream(60, range(0, 300, 100), 3), 47) == 60
+    assert size(_meta_stream(47, range(0, 300, 100), 3) + bytes(5), 47) == 47
+
+
+@pytest.mark.skipif(not os.path.exists("templates/template.mpp"), reason="needs templates/template.mpp")
+def test_a_long_edited_file_reads_like_the_clean_one(tmp_path):
+    """Out-of-order rows, a deleted row and stale table tails change nothing."""
+    import dataclasses
+    from datetime import datetime as D
+    from pymppwriter import MppWriter, Project, Task, Relation, Resource, Assignment, read_project
+    from pymppwriter.writer import PRJ, TASK_META_SIZE
+    from stale_fixture import make_stale
+    clean = tmp_path / "clean.mpp"
+    MppWriter("templates/template.mpp").write(Project(
+        "Edited for years", D(2026, 9, 7, 8),
+        [Task(1, "Phase", D(2026, 9, 7, 8), D(2026, 9, 11, 17), outline_level=1),
+         Task(2, "Design", D(2026, 9, 7, 8), D(2026, 9, 8, 17), duration_days=2,
+              outline_level=2, parent_uid=1, manual=True),
+         Task(3, "Build", D(2026, 9, 9, 8), D(2026, 9, 11, 17), duration_days=3,
+              outline_level=2, parent_uid=1),
+         Task(4, "Ship", D(2026, 9, 14, 8), D(2026, 9, 14, 8), duration_days=0, outline_level=1)],
+        [Relation(2, 3), Relation(3, 4, type="SS", lag_days=1.0)],
+        resources=[Resource(1, "Kevin McAleer"), Resource(2, "Robot", max_units=2.0)],
+        assignments=[Assignment(2, 1), Assignment(3, 2, units=0.5)]), str(clean))
+    tree = load_cfb(str(clean))
+    make_stale(tree)
+    stale = tmp_path / "stale.mpp"
+    stale.write_bytes(write_cfb(tree))
+
+    # the fixture really is the awkward case: more entries than the header declares
+    meta = tree.children[PRJ].children["TBkndTask"].children["FixedMeta"]
+    _, declared, items = B.parse_fixed_meta_auto(meta, TASK_META_SIZE)
+    assert len(items) == 2 * declared
+
+    def model(path):                           # guids are made up on every read
+        def strip(v):
+            if isinstance(v, dict):
+                return {k: strip(x) for k, x in v.items() if k != "guid"}
+            return [strip(x) for x in v] if isinstance(v, list) else v
+        return strip(dataclasses.asdict(read_project(str(path))))
+    assert [t["uid"] for t in model(stale)["tasks"]] == [1, 2, 3, 4]
+    assert model(stale) == model(clean)
+
+
 @pytest.mark.skipif(not os.environ.get("PYMPP_STALE_REFERENCE"),
                     reason="set PYMPP_STALE_REFERENCE to a long-edited Project-written file")
 def test_a_long_edited_project_file_reads_as_a_consistent_outline():

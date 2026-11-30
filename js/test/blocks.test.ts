@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import {
+  MAGIC,
   parseProps, buildProps, propsTypes, parseFieldMap, parseFixedMetaAuto, buildFixedMeta,
   splitFixedData, metaBit, setMetaBit, parseVarMeta, readVar, buildVarBlocks,
   buildCalendarData, decodeTimestamp, encodeTimestamp, encodeUnicode, decodeUnicode,
@@ -127,4 +128,42 @@ test("parses the field map and fixed records of a real project file", { skip: !e
   const first = real[0]!;
   const uidValue = dv(first).getUint32(uid!.offset, true);
   assert.equal(decodeUnicode(readVar(varData, names.table.get(uidValue)!.get(14)!)).length > 0, true);
+});
+
+/** A FixedMeta stream of `size`-byte items whose bitmaps are all ones. */
+function metaStream(size: number, offsets: number[], count: number, dataLen = 1000): Uint8Array {
+  const out = new Uint8Array(16 + size * offsets.length).fill(0xff);
+  const d = dv(out);
+  [MAGIC, 4, count, dataLen].forEach((v, i) => d.setUint32(i * 4, v, true));
+  offsets.forEach((off, i) => {
+    d.setUint32(16 + i * size, 0x160000, true);
+    d.setUint32(16 + i * size + 4, off, true);
+  });
+  return out;
+}
+
+test("the meta item size survives a stale tail", () => {
+  const size = (stream: Uint8Array, fallback: number) => parseFixedMetaAuto(stream, fallback).items[0]!.length;
+  // a clean file: the stream length over the count, whichever era wrote it
+  assert.equal(size(metaStream(96, [0, 100, 200, 300, 400], 5), 92), 96);
+  assert.equal(size(metaStream(51, [0, 100, 200, 300, 400], 5), 53), 51);
+  // the count leaves the stale items out, which used to read as items twice the size
+  assert.equal(size(metaStream(47, [0, 100, 200, 0, 100, 200], 3), 47), 47);
+  assert.equal(size(metaStream(10, [0, 20, 0, 20], 2, 40), 10), 10);
+  // ...and a count that does not divide the stream used to mean the default, right or wrong
+  assert.equal(size(metaStream(96, [0, 100, 200, 300, 0, 100, 200], 4), 92), 96);
+  // nothing fits: the answers this always gave
+  assert.equal(size(metaStream(60, [0, 100, 200], 3), 47), 60);
+  const slack = new Uint8Array(16 + 47 * 3 + 5);
+  slack.set(metaStream(47, [0, 100, 200], 3));
+  assert.equal(size(slack, 47), 47);
+});
+
+test("records can be cut by offset when the items are out of order", () => {
+  const data = Uint8Array.from({ length: 30 }, (_, i) => i);
+  const items = [0, 10, 20, 0, 10].map((off) => metaStream(47, [off], 1).subarray(16));
+  const recs = splitFixedData(data, items, true);
+  assert.deepEqual(recs.map((r) => [r[0], r.length]), [[0, 10], [10, 10], [20, 10], [0, 10], [10, 10]]);
+  // the default sizing, unchanged for the writer: the last live record is cut to nothing
+  assert.equal(splitFixedData(data, items)[2]!.length, 0);
 });

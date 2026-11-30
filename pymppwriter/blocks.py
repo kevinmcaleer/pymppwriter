@@ -121,15 +121,37 @@ def parse_fixed_meta(data: bytes, item_size: int) -> Tuple[bytes, int, List[byte
 
 
 def parse_fixed_meta_auto(data: bytes, default_size: int) -> Tuple[bytes, int, List[bytes]]:
-    """parse_fixed_meta with the item size derived from the header count, so
+    """parse_fixed_meta with the item size worked out from the stream, so
     files of any Project vintage parse (M365 uses 96/51/10-byte Fixed2Meta
-    items where 2010-era files use 92/50/9). Falls back to default_size when
-    the stream length is not an exact multiple (trailing slack)."""
-    count = struct.unpack_from("<I", data, 8)[0]
-    size = default_size
-    if count and (len(data) - 16) % count == 0:
-        size = (len(data) - 16) // count
-    return parse_fixed_meta(data, size)
+    items where 2010-era files use 92/50/9).
+
+    Normally the size is the stream length over the header count. But that
+    count is the number of *live* items, and a long-edited file keeps stale
+    ones after them, so the division can fail, or come out exact at the wrong
+    size: 2 live relations and 2 stale ones look like two 20-byte items. Items
+    cut at the wrong size have other bytes where their offsets should be. So
+    the derived size is only believed when it is near the default and its
+    items each point at their own record inside FixedData; otherwise the size
+    is the one nearest the default that cuts the stream into whole items whose
+    offsets all fit. With no such size the old answer stands: the derived
+    size, or default_size when the stream is not a multiple of the count."""
+    body = len(data) - 16
+    count, limit = struct.unpack_from("<II", data, 8)        # live items, FixedData length
+    nearby = [s for d in range(5) for s in dict.fromkeys((default_size - d, default_size + d))
+              if 8 <= s and default_size - 3 <= s]             # nearest the default first
+
+    def offsets(size):
+        return [struct.unpack_from("<I", data, pos + 4)[0] for pos in range(16, body + 16, size)]
+
+    derived = body // count if count and body % count == 0 else None
+    if derived in nearby:
+        live = offsets(derived)
+        if len(set(live)) == len(live) and all(off <= limit for off in live):
+            return parse_fixed_meta(data, derived)
+    for size in nearby:
+        if body % size == 0 and body // size >= count and all(off <= limit for off in offsets(size)):
+            return parse_fixed_meta(data, size)
+    return parse_fixed_meta(data, derived or default_size)
 
 
 def build_fixed_meta(header: bytes, items: List[bytes], data_len: Optional[int] = None) -> bytes:
